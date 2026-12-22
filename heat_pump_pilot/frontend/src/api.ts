@@ -101,7 +101,7 @@ export interface Costs {
   auxiliary: CostBlock;
   standby: CostBlock;
   heat_pump_total: { kwh_electric: number; cost_pence: number };
-  whole_home_import: { kwh: number; cost_pence: number; quality: string; prices_complete: boolean; source?: string; plausible?: boolean; limit_kwh?: number };
+  whole_home_import: { kwh: number; cost_pence: number; quality: string; prices_complete: boolean; source?: string; plausible?: boolean; limit_kwh?: number; days_with_data?: number; last_day_with_data?: string | null; heat_pump_kwh?: number };
   standing_charge_pence: number;
   standing_charge?: StandingChargeLine;
   reconciliation: { reconciled: boolean; worst_difference_kwh: number; slots: number };
@@ -152,6 +152,7 @@ export interface ShadowPlan {
   horizon_end?: string;
   predicted?: PredictedSlot[];
   horizon_hours?: number;
+  storage_learned?: boolean;
   cost?: { optimised_p: number; baseline_p: number; saving_p: number } | null;
   model?: Record<string, string | number | null> | null;
 }

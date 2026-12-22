@@ -22,8 +22,12 @@ export function EnergyFlow({ costs, title, days = 1 }: { costs: Costs; title: st
   const envSh = costs.space_heating.kwh_env ?? shHeat - shElec;
   const envDhw = costs.hot_water.kwh_env ?? dhwHeat - dhwElec;
   const imp = costs.whole_home_import.plausible === false ? 0 : costs.whole_home_import.kwh;
-  const gridToHp = imp > 0 ? Math.min(hpElec, imp) : hpElec;
-  const onsite = imp > 0 ? Math.max(hpElec - imp, 0) : 0;
+  // import readings can cover fewer hours than the heat pump's; only the hours both have can be compared
+  const hpInImport = costs.whole_home_import.heat_pump_kwh ?? hpElec;
+  const importCovers = imp > 0 && hpInImport >= hpElec * 0.98;
+  const importDays = costs.whole_home_import.days_with_data ?? days;
+  const gridToHp = importCovers ? Math.min(hpElec, imp) : hpElec;
+  const onsite = importCovers ? Math.max(hpElec - imp, 0) : 0;
   const freeAir = envSh + envDhw;
 
   const sb = costs.space_heating.balance;
@@ -100,7 +104,7 @@ export function EnergyFlow({ costs, title, days = 1 }: { costs: Costs; title: st
       </ResponsiveContainer>
       <p style={{ fontSize: 13, margin: "6px 8px 2px" }}>
         For every 1 kWh of electricity, the heat pump delivered {kwh(ratio)} kWh of heat; {kwh(freePerKwh)} kWh of that came free from the outside air.
-        {imp > 0 && costs.whole_home_import.plausible !== false ? ` The heat pump used ${kwh(hpElec)} kWh of the home's ${kwh(imp)} kWh of electricity${days === 1 ? " today" : ` over ${days} days`}.` : imp > 0 ? " Whole-home import is not shown because its data looks wrong; see System health." : ""}
+        {imp > 0 && costs.whole_home_import.plausible !== false ? ` ${importCovers ? "The" : "Over the hours that have smart meter readings, the"} heat pump used ${kwh(hpInImport)} kWh against ${kwh(imp)} kWh bought by the whole home${importCovers ? (days === 1 ? " today" : ` over ${days} days`) : days > 1 ? ` (${importDays} of ${days} days so far)` : ""}.` : imp > 0 ? " Whole-home import is not shown because its data looks wrong; see System health." : ""}
       </p>
       <p className="muted" style={{ fontSize: 12, margin: "2px 8px 4px" }}>
         Free heat from outside air is heat delivered minus electricity used. Heat pump energy figures are Vaillant's own estimates, accurate to a few percent but not a billing meter.

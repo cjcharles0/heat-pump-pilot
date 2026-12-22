@@ -74,6 +74,8 @@ export default function OverviewPage() {
           <CostTile title="Heat pump total" pence={t.heat_pump_total.cost_pence} kwh={t.heat_pump_total.kwh_electric} quality={t.space_heating.quality} />
           {t.whole_home_import.plausible === false ? (
             <div className="card urgent"><h3>Whole home import</h3><div className="big" style={{ fontSize: "1.1rem" }}>Data looks wrong</div><div className="sub">{num(t.whole_home_import.kwh, 0, " kWh")} today is above the {num(t.whole_home_import.limit_kwh, 0, " kWh")} bound. <button type="button" className="linkish" onClick={() => goToTab("System health")}>See System health</button></div></div>
+          ) : t.whole_home_import.days_with_data === 0 ? (
+            <div className="card"><h3>Whole home import</h3><div className="big">–</div><div className="sub">no readings for today yet; smart meter readings usually arrive the next day</div></div>
           ) : (
             <div className="card"><h3>Whole home import</h3><div className="big">{pounds(t.whole_home_import.cost_pence)}</div><div className="sub">{num(t.whole_home_import.kwh, 1, " kWh")} metered{t.whole_home_import.prices_complete === false ? " · prices incomplete" : ""}</div></div>
           )}

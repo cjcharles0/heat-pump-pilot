@@ -121,3 +121,12 @@ def test_addon_env_never_carries_the_gate():
     env = env_from_options({"control_enabled": True, "control_climate_entity": "climate.x"}, None, existing={"HEAT_PUMP_PILOT_CONTROL_ENABLED": "true"})
     assert "HEAT_PUMP_PILOT_CONTROL_ENABLED" not in env and "HEAT_PUMP_PILOT_CONTROL_CLIMATE_ENTITY" not in env
     assert env_from_options({}, None, existing={"HEAT_PUMP_PILOT_DEV_SIMULATED": "1"})["HEAT_PUMP_PILOT_DATA_MODE"] == "simulated"
+
+
+def test_space_heating_is_left_alone_until_heat_storage_is_learned(tmp_path):
+    settings, c, adapter = make(tmp_path=tmp_path)
+    plan = plan_with("boost", datetime(2026, 1, 10, 12, 0, tzinfo=UTC))
+    d = run(c, settings, {**plan, "storage_learned": False})
+    assert not adapter.calls and "not been learned" in d.reason
+    run(c, settings, {**plan, "storage_learned": True})
+    assert adapter.calls

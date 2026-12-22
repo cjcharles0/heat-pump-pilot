@@ -114,6 +114,8 @@ class Controller:
             await self._dhw_step(s, now, plan)
         except Exception as exc:  # noqa: BLE001
             self._log(s, now, ControlDecision(False, "failed", f"hot water: {exc}"), self.settings.control_dhw_entity)
+        if plan.get("storage_learned") is False:
+            return await self._release_if_holding(s, now, "blocked: how well the house holds heat has not been learned yet, so pre-heating could miss")
         if not self.holding:
             self.baseline_setpoint_c = current
         base = self.baseline_setpoint_c if self.baseline_setpoint_c is not None else (plan.get("model") or {}).get("setpoint_c", 21.0)

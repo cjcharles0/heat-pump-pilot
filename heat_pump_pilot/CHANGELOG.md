@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **The plan says when its savings are a rough estimate.** How well a house holds heat is learned separately from its heat loss, and a home held at a steady temperature may not show it. The plan then used a typical house without saying so. It now says so next to the saving, and Heat Pump Pilot does not move the space heating until it has been learned. The saving also names the hours it covers (up to 48) instead of always saying 24.
+- **Whole home import no longer shows £0.00 while smart meter readings are on their way.** The Overview says they have not arrived yet, Energy costs says how many days they cover, and the heat pump's share of the home's electricity compares the same hours for both.
+- The Download diagnostics button is now a large button at the bottom of System health.
+- Energy costs mentions Intelligent Octopus only if that is your tariff.
 - **Heat loss is now found in homes held at a steady temperature.** The house model learned only from half-hourly changes in room temperature. With weather compensation those are mostly sensor rounding, so it could wait forever however many days it had. It now also compares how much heat each day needed with how cold it was, over the last six weeks. Where both methods work they are combined, and the likely range widens if they disagree. The waiting message counts days with the heating on and says when they are too alike to tell.
 - **Vaillant sensors are chosen correctly in more homes:** with or without cooling or hot water, with an indoor station or boiler alongside the heat pump, and when you have renamed the entities. All six energy figures come from the same heat pump.
 - **System health says what to change in the myVAILLANT integration** when it has stopped fetching energy for two days, or when energy sensors it needs are disabled.

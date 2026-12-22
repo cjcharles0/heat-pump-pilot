@@ -56,6 +56,7 @@ class MPCInputs:
     dhw_tank_c: float | None = None
     dhw_setpoint_c: float | None = None
     solar_gain_kw: list[float] = field(default_factory=list)  # optional per-slot gains
+    storage_learned: bool = True  # False when capacity_kwh_per_k is a typical value, not learned from this house
 
 
 def _hhmm(dt: datetime) -> str:
@@ -264,18 +265,23 @@ def build_mpc_plan(inp: MPCInputs, now: datetime, model_notes: list[str] | None 
     cost, base_cost = res["cost_p"], res["baseline_cost_p"]
     tau_h = inp.capacity_kwh_per_k * 1000.0 / inp.ua_w_per_k if inp.ua_w_per_k else 0.0
     assumptions = [
-        f"Based on your learned house (it loses about {inp.ua_w_per_k * 24 / 1000:.1f} kW at -3 °C outside and holds its heat for about {tau_h:.0f} hours) "
+        f"Based on your learned house (it loses about {inp.ua_w_per_k * 24 / 1000:.1f} kW at -3 °C outside"
+        + (f" and holds its heat for about {tau_h:.0f} hours) " if inp.storage_learned else ") ") +
         f"and a heat pump efficiency of about {inp.cop_fn(7.0):.1f} at 7 °C outside.",
         f"Keeps the house between {res['comfort_band'][0]:.1f} and {res['comfort_band'][1]:.1f} °C around your {inp.setpoint_c:.1f} °C setpoint, and no colder than the setpoint at the end of the day.",
         "The comparison is the same house with an ordinary on/off thermostat, so the saving is like for like.",
-    ] + list(model_notes or [])
+    ] + ([] if inp.storage_learned else [
+        "How well your house holds heat has not been learned yet, so the plan uses a typical house. The temperatures, times and savings could be well off for yours. "
+        "It is learned when the room temperature rises and falls by a degree or so, for example with a lower temperature set overnight."]) + list(model_notes or [])
     predicted = [{"start": s["start"].isoformat(), "t_in": s["t_in"], "t_in_baseline": s["t_in_baseline"], "heat_kw": s["heat_kw"],
                   "heat_kw_baseline": s["heat_kw_baseline"], "rate_p": s["rate_p"], "t_out": s["t_out"], "cost_p": s["cost_p"],
                   "cost_p_baseline": s["cost_p_baseline"], "elec_kwh": s["elec_kwh"], "dhw_elec_kwh": dhw_elec.get(k, 0.0), "mode": modes[k]}
                  for k, s in enumerate(slots)]
     hours = len(slots) * STEP_H
     return {**base, "status": "model_based",
-            "reason": f"Optimised space heating costs about £{cost / 100:.2f} over the next {hours:.0f} hours against £{base_cost / 100:.2f} with an ordinary thermostat.",
+            "storage_learned": inp.storage_learned,
+            "reason": ("" if inp.storage_learned else "Rough estimate, because how well your house holds heat has not been learned yet. ")
+                      + f"Optimised space heating costs about £{cost / 100:.2f} over the next {hours:.0f} hours against £{base_cost / 100:.2f} with an ordinary thermostat.",
             "horizon_hours": hours,
             "actions": [a.as_dict() for a in actions],
             "next_action": _next(upcoming, now) if upcoming else {"kind": "none", "reason": "Hold the setpoint; nothing worth shifting in the plan."},

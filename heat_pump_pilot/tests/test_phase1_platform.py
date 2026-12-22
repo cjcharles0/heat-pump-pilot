@@ -123,3 +123,25 @@ def test_grouped_reports_and_csv(tmp_path):
         assert csv_text.splitlines()[0].startswith("period_start,period_end,heating_kwh_electric")
         assert len(csv_text.splitlines()) == 6
         assert c.get("/api/costs?start=2026-10-10&end=2026-10-01").status_code == 400
+
+
+def test_late_smart_meter_readings_are_not_compared_with_the_whole_period(tmp_path):
+    settings = Settings(data_mode=DataMode.SIMULATED, database_url=f"sqlite:///{tmp_path / 'late.sqlite'}", sim_days=4, sim_seed=8)
+    p = build_platform(settings)
+    asyncio.run(p.bootstrap())
+    from heat_pump_pilot.timeutils import LONDON, local_day_bounds
+
+    today = p.clock.now().astimezone(LONDON).date()
+    first = today - timedelta(days=2)
+    start, end = local_day_bounds(first)
+    n = int((end - start).total_seconds() // 1800)
+    with session_scope(settings.database_url) as s:
+        s.query(repo.m.SensorMeasurement).filter_by(signal="grid_import_kwh").delete()  # smart meter only
+        repo.upsert_metered_intervals(s, p.property_id, [(start + timedelta(minutes=30 * i), start + timedelta(minutes=30 * (i + 1)), 0.5) for i in range(n)])
+    both = p.energy_costs(first, today)
+    day1, day2 = p.energy_costs(first, first + timedelta(days=1)), p.energy_costs(first + timedelta(days=1), today)
+    imp = both["whole_home_import"]
+    assert imp["days_with_data"] == 1 and imp["last_day_with_data"] == first.isoformat()
+    assert abs(imp["heat_pump_kwh"] - day1["heat_pump_total"]["kwh_electric"]) < 0.02
+    assert imp["heat_pump_kwh"] < both["heat_pump_total"]["kwh_electric"]
+    assert day2["whole_home_import"]["days_with_data"] == 0 and day2["whole_home_import"]["last_day_with_data"] is None
