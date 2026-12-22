@@ -57,11 +57,23 @@ def vaillant_reading(state: HAState) -> str | None:
     return None
 
 
+_HEAT_PUMP_ENERGY = {Signal.HP_ELEC_HEATING_KWH, Signal.HP_ELEC_DHW_KWH, Signal.HP_HEAT_HEATING_KWH,
+                     Signal.HP_HEAT_DHW_KWH, Signal.HP_ENV_HEATING_KWH, Signal.HP_ENV_DHW_KWH}
+
+
 def match_id(state: HAState) -> str:
     """The id to match hints against: the entity id, with its reading corrected to what it reports now."""
     eid = state.entity_id.lower()
     reading = vaillant_reading(state)
-    return _VAILLANT_READING.sub(reading, eid) if reading else eid
+    if not reading:
+        return eid
+    # an id the owner has renamed may not name a reading at all; add it, keeping the device part for the exclusions
+    return _VAILLANT_READING.sub(reading, eid) if _VAILLANT_READING.search(eid) else f"{eid}_{reading}"
+
+
+def _vaillant_device(state: HAState) -> str | None:
+    """Which device a myVAILLANT energy sensor belongs to (its unique id is <device>_<reading>_<device number>)."""
+    return state.unique_id.rsplit("_", 2)[0] if state.unique_id and vaillant_reading(state) else None
 
 
 def carries(state: HAState, spec: SignalSpec) -> bool:
@@ -104,6 +116,8 @@ def _score(state: HAState, spec: SignalSpec) -> tuple[float, str]:
         return 0.0, "missing required anchor"
     if any(x in eid for x in spec.exclude):
         return 0.0, "excluded by signal rule"
+    if spec.any_of and state.platform != "mypyllant" and not any(x in eid for x in spec.any_of):
+        return 0.0, "nothing says this belongs to a heat pump"
     is_energy_counter = state.device_class == "energy" or (state.unit or "") in ("Wh", "kWh", "MWh")
     if spec.kind != SignalKind.CUMULATIVE and is_energy_counter:
         return 0.0, "energy counter cannot carry an instantaneous or boolean signal"
@@ -143,10 +157,21 @@ def propose_mappings(states: Iterable[HAState]) -> dict[Signal, list[tuple[HASta
     """For each signal, ranked candidate entities (best first)."""
     states = list(states)
     out: dict[Signal, list[tuple[HAState, float, str]]] = {}
+    # Homes differ: an indoor station, a boiler alongside, a second heat pump. All six heat pump figures must come
+    # from one device, and only a heat pump takes heat from outside: the one reporting most of those readings wins.
+    readings: dict[str, set[str]] = {}
+    for s in states:
+        dev = _vaillant_device(s)
+        if dev and not s.disabled:
+            readings.setdefault(dev, set()).add(vaillant_reading(s) or "")
+    pumps = {d: len(r) for d, r in readings.items() if any(x.startswith("earned_environment_energy") for x in r)}
+    pump = max(sorted(pumps), key=lambda d: pumps[d]) if pumps else None
     for signal, spec in SIGNAL_CATALOGUE.items():
         cands = []
         for s in states:
             sc, note = _score(s, spec)
+            if pump and signal in _HEAT_PUMP_ENERGY and _vaillant_device(s) not in (None, pump):
+                continue
             if sc > 0:
                 cands.append((s, sc, note))
         cands.sort(key=lambda c: c[1], reverse=True)
@@ -265,6 +290,11 @@ def discover_capabilities(
         c = next(c for c in caps if c.signal == sig)
         if c.status == "unavailable":
             warnings.append(f"{sig.value} is not exposed by the installation; related analytics will be estimated or omitted.")
+    if any(s.platform == "mypyllant" for s in states):
+        gone = [c.signal.value for c in caps if c.signal in _HEAT_PUMP_ENERGY and c.status == "unavailable"]
+        if gone:
+            warnings.append(f"The myVAILLANT integration is not providing {', '.join(gone)}. If you disabled those energy sensors in Home Assistant, enable them again: "
+                            "a disabled sensor is not fetched from Vaillant at all.")
     ems = next((s for s in states if s.entity_id.endswith("energy_manager_state")), None)
     if ems:
         warnings.append(

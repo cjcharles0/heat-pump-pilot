@@ -160,6 +160,7 @@ export interface SurveyInfo { kw: number; outdoor_c: number; ua_w_per_k: number;
 
 export interface HeatLoss {
   status: "ok" | "waiting";
+  model_type?: string;
   reason?: string;
   samples: number;
   days_with_data: number;
