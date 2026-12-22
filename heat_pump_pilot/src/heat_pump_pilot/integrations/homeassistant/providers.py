@@ -7,6 +7,7 @@ through a signal mapping. ``HAOctopusTariffProvider``, ``HAWeatherProvider`` and
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -29,7 +30,9 @@ from ...domain import (
 )
 from ..base import ProviderHealth
 from .client import HAClient, HAState
-from .discovery import discover_capabilities, manual_candidates
+from .discovery import carries, discover_capabilities, manual_candidates, vaillant_reading
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -39,6 +42,9 @@ class MappedSignal:
     unit_scale: float
     quality: Quality
     provenance: Provenance
+    # The integration's own hourly statistic for this reading, when it writes one. It then replaces the
+    # sensor as the source: every figure is in its own hour, and late or missed hours are filled in.
+    hourly_id: str | None = None
 
 
 def mapping_from_report(report: CapabilityReport) -> list[MappedSignal]:
@@ -150,7 +156,64 @@ class HATelemetryProvider:
         self.last_candidates = {sig.value: rows for sig, rows in manual_candidates(states).items()}
         report = apply_overrides(report, self.overrides or {}, self.last_states)
         self.mapping = mapping_from_report(report)
+        try:
+            self._hourly_ids = {x["statistic_id"] for x in await self.client.statistic_ids() if x.get("source") == "mypyllant"}
+        except Exception as exc:  # noqa: BLE001  (older Home Assistant, or a client without it: use the sensors)
+            log.warning("could not list hourly statistics, using the sensors instead: %s", exc)
+            self._hourly_ids = set()
+        self._attach_hourly()
         return report
+
+    _hourly_ids: set[str] = set()
+
+    def _attach_hourly(self) -> None:
+        for mp in self.mapping:
+            st = self.last_states.get(mp.entity_id)
+            if st is None or st.platform != "mypyllant" or not st.unique_id or SIGNAL_CATALOGUE[mp.signal].unit != "kWh":
+                continue
+            sid = f"mypyllant:{st.unique_id}".lower().replace("-", "_")  # how the integration builds it
+            mp.hourly_id = sid if sid in self._hourly_ids else None
+
+    def labels_changed(self) -> bool:
+        """Has a mapped myVAILLANT sensor started reporting something else since discovery?"""
+        live = getattr(self, "live_states", None) or {}
+        for mp in self.mapping:
+            was, now = self.last_states.get(mp.entity_id) if hasattr(self, "last_states") else None, live.get(mp.entity_id)
+            if was is None or now is None or was.platform != "mypyllant":
+                continue
+            before = vaillant_reading(HAState(was.entity_id, "", was.attributes, platform="mypyllant"))
+            after = vaillant_reading(HAState(now.entity_id, "", now.attributes, platform="mypyllant"))
+            if before and after and before != after:
+                return True
+        return False
+
+    def mislabelled(self, signal: Signal, source_ref: str) -> bool:
+        """Is *source_ref* a myVAILLANT entity that does not carry *signal*, whatever its id says?"""
+        entity_id = source_ref.split("#", 1)[0]
+        st = getattr(self, "last_states", {}).get(entity_id)
+        if st is None or vaillant_reading(st) is None or any(mp.signal == signal and mp.entity_id == entity_id for mp in self.mapping):
+            return False
+        return not carries(st, SIGNAL_CATALOGUE[signal])
+
+    async def read_hourly(self, start: datetime, end: datetime) -> dict[Signal, list[Measurement]]:
+        """The integration's hourly statistics, as running totals in kWh stamped at the end of each hour."""
+        wanted = {mp.hourly_id: mp for mp in self.mapping if mp.hourly_id}
+        out: dict[Signal, list[Measurement]] = {mp.signal: [] for mp in wanted.values()}
+        t = start
+        while wanted and t < end:
+            upto = min(t + timedelta(days=14), end)
+            part = await self.client.statistics(list(wanted), t, upto, period="hour", types=("sum",), units={"energy": "kWh"})
+            for sid, rows in part.items():
+                mp = wanted[sid]
+                for row in rows:
+                    t0 = row["start"]
+                    t0 = datetime.fromtimestamp(t0 / 1000, tz=timezone.utc) if isinstance(t0, (int, float)) else datetime.fromisoformat(t0)
+                    if row.get("sum") is None or t0 + timedelta(hours=1) > end:  # an hour still running is not final
+                        continue
+                    out[mp.signal].append(Measurement(signal=mp.signal, ts=t0 + timedelta(hours=1), value=float(row["sum"]), quality=mp.quality,
+                                                      provenance=mp.provenance, source_ref=f"{mp.entity_id}#hourly"))
+            t = upto
+        return out
 
     def set_overrides(self, overrides: dict[str, dict[str, Any]], report: CapabilityReport | None = None) -> CapabilityReport | None:
         """Apply new overrides to the last report without a round trip to Home Assistant."""
@@ -159,6 +222,8 @@ class HATelemetryProvider:
             return None
         report = apply_overrides(report, overrides, getattr(self, "last_states", None))
         self.mapping = mapping_from_report(report)
+        if hasattr(self, "last_states"):
+            self._attach_hourly()
         return report
 
     async def read_measurements(self) -> list[Measurement]:
@@ -177,7 +242,7 @@ class HATelemetryProvider:
             confirmed = self._confirmed = {}
         for m in self.mapping:
             st = states.get(m.entity_id)
-            if st is None:
+            if st is None or m.hourly_id:  # hourly figures come from read_hourly, never from the sensor as well
                 continue
             meas = measurement_from_state(m, st, now)
             if meas:
@@ -231,7 +296,7 @@ class HATelemetryProvider:
         which the accounting then mistook for a meter reset. Means are stamped at
         the middle of the hour.
         """
-        ids = [m.entity_id for m in self.mapping]
+        ids = [m.entity_id for m in self.mapping if not m.hourly_id]
         stats: dict[str, list[dict[str, Any]]] = {}
         chunk = timedelta(days=14)
         t = start
@@ -240,7 +305,7 @@ class HATelemetryProvider:
             for eid, rows in part.items():
                 stats.setdefault(eid, []).extend(rows)
             t += chunk
-        by_id = {m.entity_id: m for m in self.mapping}
+        by_id = {m.entity_id: m for m in self.mapping if not m.hourly_id}
         now = datetime.now(tz=timezone.utc)
         out: list[Measurement] = []
 

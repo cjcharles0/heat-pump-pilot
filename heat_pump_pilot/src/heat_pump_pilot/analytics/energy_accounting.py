@@ -108,6 +108,14 @@ def counter_to_intervals(
     prof = profile or profile_for(readings)
     if max_rate_kwh_per_h is not None:
         prof = CounterProfile(max_rate_kwh_per_h, prof.lag_h, prof.daily_reset, prof.max_gap_h)
+    hourly = sorted((m for m in readings if m.value is not None and (m.source_ref or "").endswith("#hourly")), key=lambda m: m.ts)
+    if hourly:
+        # An integration's own hourly figures are already in the right hour: use them as they are, and
+        # anything else only for the time before they begin.
+        begins = hourly[0].ts - timedelta(hours=1)
+        older = [m for m in readings if not (m.source_ref or "").endswith("#hourly") and m.ts <= begins]
+        before = counter_to_intervals(older, category, slot, max_gap, resolution_downgrade, None, prof, discards) if older else []
+        return [i for i in before if i.start < begins] + _hourly_intervals(hourly, category, slot)
     by_source: dict[str | None, list[Measurement]] = {}
     for m in readings:
         by_source.setdefault(m.source_ref, []).append(m)
@@ -228,6 +236,21 @@ def counter_to_intervals(
     return out
 
 
+def _hourly_intervals(rows: list[Measurement], category: str, slot: timedelta) -> list[EnergyInterval]:
+    """Each row is a running total at the end of its hour, so its rise belongs to that hour alone, even after a
+    gap: hours with no row are unknown, not zero, and nothing is spread across them."""
+    out = []
+    n = max(1, round(timedelta(hours=1) / slot))
+    for prev, cur in zip(rows, rows[1:]):
+        # a total that falls was restarted by the integration, so it counts from zero again
+        kwh = cur.value - prev.value if cur.value >= prev.value else cur.value
+        if cur.value < prev.value and kwh > profile_for(rows).max_rate_kwh_per_h:
+            continue  # not a restart, but a re-based total: this hour cannot be known
+        t0 = cur.ts - timedelta(hours=1)
+        out += [EnergyInterval(t0 + i * slot, t0 + (i + 1) * slot, round(kwh / n, 6), cur.quality, category, ["hourly_statistics"]) for i in range(n)]
+    return out
+
+
 def energy_balance(elec_kwh: float, heat_kwh: float, env_kwh: float | None, tolerance: float = 0.10) -> dict:
     """Check a heat pump's own figures add up: heat delivered = electricity + heat from outside air.
 
@@ -241,6 +264,9 @@ def energy_balance(elec_kwh: float, heat_kwh: float, env_kwh: float | None, tole
             # aroTHERM plus where myVAILLANT reported 10-25 kWh a day of hot water heat and 0 kWh of electricity)
             return {"status": "inconsistent", "cop": None, "elec_kwh": elec_kwh, "heat_kwh": heat_kwh, "env_kwh": env_kwh,
                     "mismatch_pct": 100.0, "reason": "heat_without_electricity"}
+        return {"status": "idle", "cop": None, "elec_kwh": elec_kwh, "heat_kwh": heat_kwh, "env_kwh": env_kwh}
+    if elec_kwh < 0.5 and heat_kwh < 0.05 and (env_kwh or 0.0) < 0.05:
+        # pumps and controls on a day with no heating: electricity with no heat at all is not a fault
         return {"status": "idle", "cop": None, "elec_kwh": elec_kwh, "heat_kwh": heat_kwh, "env_kwh": env_kwh}
     cop = heat_kwh / elec_kwh if elec_kwh else None
     if env_kwh is not None and heat_kwh > 0:

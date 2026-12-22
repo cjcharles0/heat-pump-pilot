@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..db import models as m
@@ -51,6 +51,35 @@ def upsert_measurements(session: Session, property_id: int, measurements: list[M
         )
         inserted += 1
     return inserted
+
+
+def replace_hourly(session: Session, property_id: int, signal: str, since: datetime, rows: list[Measurement]) -> int:
+    """Store an integration's hourly running total for *signal*, replacing what was held from *since*.
+
+    Replaced rather than added to, because late corrections change hours already stored. Sensor readings of
+    the same signal from the first hourly row on are removed: they are the same energy, seen less accurately,
+    and keeping both would count it twice."""
+    if not rows:
+        return 0
+    first = min(r.ts for r in rows)
+    mm = m.SensorMeasurement
+    mine = (mm.property_id == property_id, mm.signal == signal)
+    session.execute(delete(mm).where(*mine, mm.source_ref.like("%#hourly"), or_(mm.ts > since, mm.source_ref != rows[0].source_ref)))
+    session.execute(delete(mm).where(*mine, or_(mm.source_ref.is_(None), mm.source_ref.not_like("%#hourly")), mm.ts >= first - timedelta(hours=1)))
+    session.flush()
+    return upsert_measurements(session, property_id, rows)
+
+
+def drop_mislabelled(session: Session, property_id: int, signals: list, is_wrong) -> int:
+    """Remove counter readings that came from an entity now known to carry a different reading."""
+    n = 0
+    for sig in signals:
+        mm = m.SensorMeasurement
+        refs = session.scalars(select(mm.source_ref).where(mm.property_id == property_id, mm.signal == sig.value).distinct()).all()
+        for ref in refs:
+            if ref and is_wrong(sig, ref):
+                n += session.execute(delete(mm).where(mm.property_id == property_id, mm.signal == sig.value, mm.source_ref == ref)).rowcount
+    return n
 
 
 def upsert_rates(session: Session, rates: list[RateInterval], observed_at: datetime) -> int:
