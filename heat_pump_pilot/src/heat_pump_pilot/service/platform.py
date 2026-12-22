@@ -463,7 +463,8 @@ class Platform:
             hh = (loc.hour, 0 if loc.minute < 30 else 30)
             dhw = p.get("dhw_elec_kwh", 0.0) if with_dhw else 0.0
             u = usual.get(hh, 0.0) + (usual_dhw.get(hh, 0.0) if with_dhw else 0.0)
-            planned = p["elec_kwh"] + dhw
+            # space heating is only moved once the house's heat storage is learned (Controller.step)
+            planned = (p["elec_kwh"] if plan.get("storage_learned", True) else usual.get(hh, 0.0)) + dhw
             ordinary_day = trial and Controller.trial_day_is_baseline(st)
             extra = max(0.0, planned - u) if acting and not ordinary_day else 0.0
             slots.append({"start": p["start"], "planned_kwh": round(planned, 3), "hot_water_kwh": round(dhw, 3), "usual_kwh": round(u, 3),
@@ -1484,10 +1485,10 @@ class Platform:
         priced, via_predbat = self._predbat_prices(priced, now, extra_kw)
         inp = MPCInputs(starts=[sp.start for sp in priced], rate_p=[sp.rate_p_per_kwh for sp in priced],
                         t_out=[t_out_at(sp.start) for sp in priced], ua_w_per_k=est["heat_loss_w_per_k"],
-                        capacity_kwh_per_k=est["capacity_kwh_per_k"] or 5.0, internal_gain_kw=est["internal_gain_kw"] or 0.0,
+                        capacity_kwh_per_k=est["capacity_kwh_per_k"] or 5.0, storage_learned=bool(est["capacity_kwh_per_k"]), internal_gain_kw=est["internal_gain_kw"] or 0.0,
                         cop_fn=cop_model.cop_at, hp_capacity_kw=hp["capacity_kw"], t_in0=t_in0, setpoint_c=setpoint,
                         tolerance_c=tolerance, dhw_tank_c=value(Signal.DHW_TANK_TEMPERATURE), dhw_setpoint_c=value(Signal.DHW_SETPOINT))
-        notes = [f"Building model confidence {est['confidence']:.0%} from {est['samples']} half-hours; heat pump model {hp['status']} "
+        notes = [f"Building model confidence {est['confidence']:.0%} from {est['samples']} {'days' if est.get('model_type') == 'daily_balance' else 'half-hours'}; heat pump model {hp['status']} "
                  f"({hp['samples']} hours, confidence {hp['confidence']:.0%})."]
         plan = build_mpc_plan(inp, now, model_notes=notes)
         if via_predbat:
@@ -1743,7 +1744,8 @@ class Platform:
                 ri = book.rate_at(now)
                 rate_now = ri.rate_p_per_kwh if ri else None
             full = self.shadow_plan(s, now)
-            plan = {"status": full["status"], "reason": full["reason"], "actions": full["actions"], "cost": full.get("cost"), "model": full.get("model")}
+            plan = {"status": full["status"], "reason": full["reason"], "actions": full["actions"], "cost": full.get("cost"), "model": full.get("model"),
+                    "horizon_hours": full.get("horizon_hours"), "storage_learned": full.get("storage_learned")}
             heat_loss = self.thermal_estimate(s, now=now)
             heat_pump = dict(self.heat_pump_estimate(s, now=now))
             heat_pump.pop("model", None)
@@ -1831,6 +1833,11 @@ class Platform:
         standby = [c["hp_standby"] for c in by_slot.values()]
         sc_, sk, _ = cost_of(standby)
         gc, gk, gok = cost_of(grid_imp)
+        # smart meter readings arrive a day or more late, so the import can cover fewer hours than the heat pump:
+        # compare the two only over the hours both have
+        import_slots = {as_utc(i.start) for i in grid_imp}
+        hp_in_import = round(sum(i.kwh for i in [*heat_e, *dhw_e, *aux_h, *aux_d, *standby] if as_utc(i.start) in import_slots), 3)
+        import_days = sorted({t.astimezone(LONDON).date() for t in import_slots})
         heat_kwh_th = round(sum(i.kwh for i in heat_th), 3)
         dhw_kwh_th = round(sum(i.kwh for i in dhw_th), 3)
         # The electricity standing charge is a fixed amount per day: every day the period has reached
@@ -1912,6 +1919,8 @@ class Platform:
             "standby": {"kwh_electric": round(sk, 3), "cost_pence": sc_, "quality": "estimated"},
             "heat_pump_total": {"kwh_electric": round(hk + dk + auxk + sk, 3), "cost_pence": round(hc + dc + auxc + sc_, 2)},
             "whole_home_import": {"kwh": gk, "cost_pence": gc, "quality": q_of(grid_imp), "prices_complete": gok, "source": import_source,
+                                  "days_with_data": len(import_days), "last_day_with_data": import_days[-1].isoformat() if import_days else None,
+                                  "heat_pump_kwh": hp_in_import,
                                   "plausible": gk <= _import_limit_kwh((end_day - start_day).days),
                                   "limit_kwh": _import_limit_kwh((end_day - start_day).days)},
             "standing_charge_pence": round(sc_pence, 2),

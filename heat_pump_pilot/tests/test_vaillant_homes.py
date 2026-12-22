@@ -123,3 +123,14 @@ def test_house_model_reports_a_steady_house_and_warns_when_energy_stops(tmp_path
         p.telemetry.mapping = [MappedSignal(Signal.HP_HEAT_HEATING_KWH, "sensor.h", 0.001, Quality.SENSOR, Provenance.HOME_ASSISTANT, "mypyllant:h")]
         assert p._energy_feed_warnings(s, now) == []
         assert "Seconds between energy data updates" in p._energy_feed_warnings(s, now + timedelta(days=3))[0]
+
+
+def test_overview_carries_the_rough_estimate_note_and_the_hours_covered(tmp_path):
+    p = build_platform(Settings(data_mode=DataMode.SIMULATED, database_url=f"sqlite:///{tmp_path / 'o.sqlite'}", sim_days=12))
+    asyncio.run(p.bootstrap())
+    real = p.thermal_estimate
+    p.thermal_estimate = lambda s, **kw: {**real(s, **kw), "capacity_kwh_per_k": None, "time_constant_h": None}
+    p._memo.clear()
+    plan = p.overview()["plan"]
+    assert plan["status"] == "model_based", plan
+    assert plan["storage_learned"] is False and plan["horizon_hours"] > 24 and plan["reason"].startswith("Rough estimate")

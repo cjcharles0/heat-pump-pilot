@@ -92,3 +92,13 @@ def test_platform_switches_to_model_based_plan_and_scores_accuracy(tmp_path):
     ov = p.overview()
     assert ov["heat_pump"]["observed_mean_cop"] > 1.5
     assert ov["today"]["gas_equivalent"]["cost_pence"] >= 0
+
+
+def test_plan_says_when_heat_storage_is_a_typical_value():
+    now = datetime(2026, 1, 10, 1, 0, tzinfo=UTC)
+    learned, typical = _inputs(now), _inputs(now)
+    typical.storage_learned = False
+    a, b = build_mpc_plan(learned, now), build_mpc_plan(typical, now)
+    assert a["storage_learned"] is True and "Rough estimate" not in a["reason"] and "holds its heat" in a["assumptions"][0]
+    assert b["storage_learned"] is False and b["reason"].startswith("Rough estimate") and "holds its heat" not in b["assumptions"][0]
+    assert any("uses a typical house" in x for x in b["assumptions"])
