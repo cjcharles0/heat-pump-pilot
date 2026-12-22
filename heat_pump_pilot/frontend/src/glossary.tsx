@@ -27,7 +27,7 @@ export const GLOSSARY: Record<string, string> = {
   monitor_plan: "In Monitor mode the plan is shown for interest only; nothing acts on it and it is not saved.",
   saving_vs: "Saving per kWh against the dearer period the action avoids.",
   unaccounted: "The energy counters do not quite balance. Usually hourly figures arriving late; it corrects itself within a couple of hours.",
-  heat_loss: "Heat loss: how much heating power the house needs to hold 21 °C inside at the design outdoor temperature, the way an installer's heat loss survey quotes it. Heat Pump Pilot learns it from how fast the house cools and how much heat it takes to hold temperature.",
+  heat_loss: "Heat loss: how much heating power the house needs to hold 21 °C inside at the design outdoor temperature, the way an installer's heat loss survey quotes it. Heat Pump Pilot learns it from how much heat the house needs on colder and milder days and, where the room temperature moves enough to tell, how fast it cools.",
   w_per_k: "Watts per °C of inside/outside difference. Multiply by the temperature difference to get the heating power needed.",
   cooling_rate: "How quickly the indoor temperature falls with the heating off, starting from 21 °C at 5 °C outside. Depends on heat loss and how much heat the building fabric stores.",
   design_temperature: "The coldest outdoor temperature a heating system is sized for in your region, the way installers quote heat loss. Change it on the Settings tab.",

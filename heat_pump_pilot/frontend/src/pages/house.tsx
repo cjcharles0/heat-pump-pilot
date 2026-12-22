@@ -45,9 +45,9 @@ export function YourHouse({ hl, hp }: { hl: HeatLoss; hp: HeatPump }) {
       <Efficiency e={hp.hot_water} lookback={hp.lookback_days} why={hp.why_differs} />
       {ok && (
         <div className="card">
-          <h3>Based on<Info text={`Half-hour readings where indoor temperature, outdoor temperature and heat delivered were all present. Heating ran ${num(hl.heating_hours, 0)} hours in the window.`} /></h3>
-          <div className="big" style={{ fontSize: "1.1rem" }}>{hl.samples.toLocaleString("en-GB")} half-hour readings</div>
-          <div className="sub">over {hl.days_with_data} {hl.days_with_data === 1 ? "day" : "days"} (looks back {hl.lookback_days} days){hl.outdoor_range_c ? `, ${hl.outdoor_range_c[0]} to ${hl.outdoor_range_c[1]} °C outside` : ""}</div>
+          <h3>Based on<Info text={hl.model_type === "daily_balance" ? `Complete days with the heating on. Heat Pump Pilot compares how much heat each day needed with how cold it was outside.` : `Half-hour readings where indoor temperature, outdoor temperature and heat delivered were all present. Heating ran ${num(hl.heating_hours, 0)} hours in the window.`} /></h3>
+          <div className="big" style={{ fontSize: "1.1rem" }}>{hl.samples.toLocaleString("en-GB")} {hl.model_type === "daily_balance" ? "days with the heating on" : "half-hour readings"}</div>
+          <div className="sub">{hl.model_type === "daily_balance" ? `from the last ${hl.lookback_days} days` : `over ${hl.days_with_data} ${hl.days_with_data === 1 ? "day" : "days"} (looks back ${hl.lookback_days} days)`}{hl.outdoor_range_c ? `, ${hl.model_type === "daily_balance" ? "averaging " : ""}${hl.outdoor_range_c[0]} to ${hl.outdoor_range_c[1]} °C outside` : ""}</div>
         </div>
       )}
     </div>

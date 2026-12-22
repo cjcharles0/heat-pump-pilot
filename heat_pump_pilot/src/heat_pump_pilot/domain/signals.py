@@ -116,6 +116,8 @@ class SignalSpec:
     # Every substring in ``require`` must appear in the entity id; any in ``exclude`` rejects it.
     require: tuple[str, ...] = ()
     exclude: tuple[str, ...] = ()
+    # At least one of these must appear in the id, unless the entity comes from the heat pump's own integration.
+    any_of: tuple[str, ...] = ()
     # Hints that only count for entities from one integration, for names too generic to trust
     # elsewhere (myVAILLANT's "<device>_current_power"). Scored below the plain hints.
     platform_hints: dict[str, tuple[str, ...]] = field(default_factory=dict)
@@ -128,6 +130,10 @@ _RATE = {"GBP/kWh": 100.0, "p/kWh": 1.0, "£/kWh": 100.0}
 # (arotherm_pro, arotherm_plus, arotherm_split ...). Heat pump signals therefore match on the reading
 # and exclude the indoor unit, whose counters cover the backup heater rather than the heat pump.
 _NOT_OUTDOOR_UNIT = ("vwz", "unitower", "hydraulic_station", "backup_heater", "immersion")
+
+# Air conditioners, fridges and dehumidifiers have compressors and defrost cycles too.
+_HEAT_PUMP_NAMES = ("heat_pump", "heatpump", "arotherm", "vaillant", "ebus")
+_OTHER_COMPRESSORS = ("aircon", "air_con", "fridge", "freezer", "dehumidifier")
 
 SIGNAL_CATALOGUE: dict[Signal, SignalSpec] = {
     s.signal: s
@@ -176,9 +182,11 @@ SIGNAL_CATALOGUE: dict[Signal, SignalSpec] = {
                    "Controller operating state (HEATING, DHW, STANDBY, ...)",
                    hints=("energy_manager_state", "circuit_0_state", "operating_state")),
         SignalSpec(Signal.HP_COMPRESSOR_ON, "bool", SignalKind.STATE, "Compressor running",
-                   default_quality=Quality.UNAVAILABLE, hints=("compressor",), domains=("binary_sensor",)),
+                   default_quality=Quality.UNAVAILABLE, hints=("compressor",), domains=("binary_sensor",),
+                   any_of=_HEAT_PUMP_NAMES, exclude=_OTHER_COMPRESSORS),
         SignalSpec(Signal.HP_DEFROST_ACTIVE, "bool", SignalKind.STATE, "Defrost in progress",
-                   default_quality=Quality.UNAVAILABLE, hints=("defrost",), domains=("binary_sensor",)),
+                   default_quality=Quality.UNAVAILABLE, hints=("defrost",), domains=("binary_sensor",),
+                   any_of=_HEAT_PUMP_NAMES, exclude=_OTHER_COMPRESSORS),
         SignalSpec(Signal.HP_ON_OFF_CYCLES, "count", SignalKind.CUMULATIVE, "Compressor on/off cycles",
                    default_quality=Quality.MANUFACTURER_ESTIMATED, hints=("arotherm_pro_on_off_cycles", "on_off_cycles"), exclude=_NOT_OUTDOOR_UNIT),
         SignalSpec(Signal.HP_OPERATION_HOURS, "h", SignalKind.CUMULATIVE, "Compressor operating hours",

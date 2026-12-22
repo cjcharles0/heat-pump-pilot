@@ -13,7 +13,7 @@ known parameters and to show what data variation is needed.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -30,6 +30,7 @@ class RCParameters:
     rmse_c: float | None = None
     confidence: float = 0.0
     notes: list[str] | None = None
+    r2: float | None = None  # share of the variation the fit explains
 
 
 def survey_to_coefficient(design_kw: float, design_indoor_c: float, design_outdoor_c: float) -> float:
@@ -126,4 +127,54 @@ def fit_rc_model(
         rmse_c=rmse,
         confidence=confidence,
         notes=notes,
+        r2=float(1.0 - (resid @ resid) / max(float(((y - y.mean()) ** 2).sum()), 1e-12)),
     )
+
+
+def combine_estimates(a: RCParameters, b: RCParameters) -> RCParameters:
+    """Two independent looks at the same heat loss: weight by precision, and widen the range by their disagreement."""
+    sa, sb = max(a.ua_ci_high - a.ua_ci_low, 1e-6) / 2, max(b.ua_ci_high - b.ua_ci_low, 1e-6) / 2
+    wa, wb = 1 / sa**2, 1 / sb**2
+    ua = (a.ua_w_per_k * wa + b.ua_w_per_k * wb) / (wa + wb)
+    half = float(np.hypot((wa + wb) ** -0.5, abs(a.ua_w_per_k - b.ua_w_per_k) / 2))
+    return replace(a, ua_w_per_k=float(ua), ua_ci_low=float(ua - half), ua_ci_high=float(ua + half),
+                   confidence=float(np.clip(1.0 - half / max(ua, 1e-6), 0.0, 1.0)))
+
+
+MIN_BALANCE_DAYS = 7
+
+
+def fit_daily_balance(dt_c: np.ndarray, q_heat_kw: np.ndarray, irradiance_kw_m2: np.ndarray | None = None) -> RCParameters | None:
+    """Heat loss from one energy balance per day: Q = UA * (T_in - T_out) - a * G - Q_int.
+
+    ``fit_rc_model`` learns from how the room temperature moves each half hour. In a house held at a steady
+    temperature those moves are mostly sensor rounding, and the answer can even come out negative. Over a
+    whole day the heat stored in the fabric nearly cancels, so the heat a day needed against how cold it was
+    gives the heat loss directly. It says nothing about capacity. None when there is too little to go on.
+    """
+    dt, q = np.asarray(dt_c, float), np.asarray(q_heat_kw, float)
+    g = np.asarray(irradiance_kw_m2, float) if irradiance_kw_m2 is not None else np.full_like(dt, np.nan)
+    ok = np.isfinite(dt) & np.isfinite(q) & (q * 24.0 >= 1.0)  # a day without heating says little about the loss
+    dt, q, g = dt[ok], q[ok], g[ok]
+    n = len(q)
+    if n < MIN_BALANCE_DAYS or np.std(dt) < 1.0:
+        return None
+
+    def solve(X):
+        inv = np.linalg.inv(X.T @ X + 1e-9 * np.eye(X.shape[1]))
+        theta = inv @ X.T @ q
+        resid = q - X @ theta
+        return theta, np.sqrt(np.diag(inv) * float(resid @ resid) / max(1, n - X.shape[1])), resid
+
+    theta, se, resid = solve(np.column_stack([dt, -np.ones(n)]))
+    ua, ua_se, gain, aperture = theta[0], se[0], theta[1], 0.0
+    if n >= 14 and np.all(np.isfinite(g)) and np.std(g) > 1e-3:
+        t2, s2, r2_ = solve(np.column_stack([dt, -np.ones(n), -g]))
+        if t2[2] > s2[2]:  # sunshine only when it shows: a positive effect clear of its own uncertainty
+            ua, ua_se, gain, aperture, resid = t2[0], s2[0], t2[1], t2[2], r2_
+    half = (1.96 if n >= 20 else 2.2 if n >= 12 else 2.5) * ua_se  # wider while there are few days
+    return RCParameters(
+        ua_w_per_k=float(ua * 1000.0), capacity_kwh_per_k=float("nan"), solar_aperture_m2=float(aperture), internal_gain_kw=float(gain),
+        ua_ci_low=float((ua - half) * 1000.0), ua_ci_high=float((ua + half) * 1000.0), n_samples=n,
+        confidence=float(np.clip(1.0 - half / max(ua, 1e-6), 0.0, 1.0)), notes=[],
+        r2=float(1.0 - (resid @ resid) / max(float(((q - q.mean()) ** 2).sum()), 1e-12)))

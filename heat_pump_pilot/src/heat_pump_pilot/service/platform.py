@@ -6,6 +6,7 @@ read-only with respect to equipment in every mode.
 
 from __future__ import annotations
 
+import bisect
 import logging
 import math
 import statistics
@@ -14,6 +15,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import func
+
 from ..analytics import allocate_heat_pump_categories, counter_to_intervals, energy_balance, reconcile
 from ..config import DataMode, OperatingMode, Settings, get_settings
 from ..db import init_db, session_scope
@@ -21,7 +24,7 @@ from ..db import models as m
 from ..db.session import as_utc
 from ..domain import SIGNAL_CATALOGUE, CapabilityReport, Measurement, Provenance, Quality, RateInterval, Signal
 from ..integrations.base import ProviderHealth
-from ..model import DESIGN_INDOOR_C, COPModel, design_outdoor_c, fit_cop_model, fit_rc_model, prior_cop_model, survey_to_coefficient
+from ..model import DESIGN_INDOOR_C, MIN_BALANCE_DAYS, COPModel, combine_estimates, design_outdoor_c, fit_cop_model, fit_daily_balance, fit_rc_model, prior_cop_model, survey_to_coefficient
 from ..optimiser import MPCInputs, build_mpc_plan, build_shadow_plan
 from ..pricing import RATES_AS_OF, REGION_NAMES, PriceClass, planning_prices, price_actual, reconcile_template, SlotPrice, build_rate_book, classify_slots, load_templates, replay, replay_with_book, scenario_intervals, standing_charge_for_period, standing_charge_per_day, tariff_family
 from ..timeutils import LONDON, local_day_bounds, now_utc
@@ -162,6 +165,17 @@ class Platform:
         await self.poll_once()
         if self.settings.data_mode == DataMode.HOME_ASSISTANT:
             await self.backfill_rates(self.settings.backfill_days)
+
+    def _energy_feed_warnings(self, s, now: datetime) -> list[str]:
+        """The myVAILLANT integration only fetches energy on the schedule its owner chose, and the default is never."""
+        mapped = {x.signal.value for x in getattr(self.telemetry, "mapping", []) if getattr(x, "hourly_id", None)}
+        if not mapped:
+            return []
+        latest = s.query(func.max(m.SensorMeasurement.ts)).filter(m.SensorMeasurement.property_id == self.property_id, m.SensorMeasurement.signal.in_(mapped)).scalar()
+        if latest is None or now - as_utc(latest) <= timedelta(hours=48):  # the EU Data Act source runs a day behind by design
+            return []
+        return [f"No Vaillant energy figures since {as_utc(latest).astimezone(LONDON):%d %B at %H:%M}. Efficiency, costs and heat loss wait for them. In Home Assistant, open the "
+                "myVAILLANT integration's options and set 'Seconds between energy data updates' (7200 is a safe choice), or turn on 'Refresh energy data once per night'."]
 
     def _drop_mislabelled(self) -> int:
         """Forget energy filed under the wrong signal because an entity id no longer matches its reading."""
@@ -660,25 +674,36 @@ class Platform:
                 "outdoor_range_c": [round(min(outdoor_seen), 1), round(max(outdoor_seen), 1)] if outdoor_seen else None,
                 "heating_hours": round(heat_on_hours, 1), "rated_kw": self.settings.heat_pump_rated_kw}
 
-        def waiting(_detail: str = "") -> dict[str, Any]:
-            so_far = f"So far: {days_with_data} {'day' if days_with_data == 1 else 'days'} of data"
-            if outdoor_seen:
-                so_far += f", outdoor temperatures {min(outdoor_seen):.0f} to {max(outdoor_seen):.0f} °C"
-            reason = ("Heat Pump Pilot works out your home's heat loss from how fast it cools between heating cycles. "
-                      "It needs about 7 cold days to measure heat loss accurately. " + so_far + ".")
-            return {**base, "status": "waiting", "reason": reason}
+        daily = self._daily_balance_days(s, now)
+        heated = [d for d in daily if d["q_kw"] * 24.0 >= 1.0]
 
-        if usable < 48:
-            return waiting(f"Only {usable} usable half-hours of indoor, outdoor and heating data so far; it needs at least one full day.")
-        fit = fit_rc_model(t_in, t_out, q_kw, pv if have_pv else None, step_hours=0.5, survey_ua_w_per_k=survey_ua)
-        if not math.isfinite(fit.ua_w_per_k) or fit.ua_w_per_k <= 0:
-            return waiting("The readings so far do not pin down a physical value yet. " + "; ".join(fit.notes or []))
+        def waiting() -> dict[str, Any]:
+            n_days = len(heated)
+            so_far = f"So far: {n_days} {'day' if n_days == 1 else 'days'} with the heating on"
+            if heated:
+                so_far += f", averaging {min(d['t_out'] for d in heated):.0f} to {max(d['t_out'] for d in heated):.0f} °C outside"
+            need = ("Those days are too alike to tell yet; a colder or milder spell will settle it." if n_days >= MIN_BALANCE_DAYS
+                    else "It needs about 7 cold days to measure heat loss accurately.")
+            return {**base, "status": "waiting", "reason": "Heat Pump Pilot works out your home's heat loss by comparing how much heat it needs on "
+                                                           f"colder and milder days. {need} {so_far}."}
+
+        rc = fit_rc_model(t_in, t_out, q_kw, pv if have_pv else None, step_hours=0.5, survey_ua_w_per_k=survey_ua) if usable >= 48 else None
+        # The half-hourly model is only believed where the room temperature really follows the heating.
+        rc_ok = (rc is not None and math.isfinite(rc.ua_w_per_k) and 0 < rc.ua_w_per_k <= 2000 and (rc.r2 or 0.0) >= self.MIN_RC_R2
+                 and rc.confidence >= 0.3 and (rc.ua_ci_low or -1.0) > 0)
+        fit = fit_daily_balance([d["t_in"] - d["t_out"] for d in daily], [d["q_kw"] for d in daily], [d["sun_kw"] for d in daily]) if daily else None
+        if fit is not None and fit.confidence >= 0.3 and (fit.ua_ci_low or -1.0) > 0 and fit.ua_w_per_k <= 2000:
+            if rc_ok:
+                fit = combine_estimates(fit, rc)
+            base.update(model_type="daily_balance", lookback_days=self.BALANCE_DAYS, days_with_data=len(heated), samples=len(heated),
+                        window_start=daily[0]["start"].isoformat(), window_end=(daily[-1]["start"] + timedelta(days=1)).isoformat(),
+                        outdoor_range_c=[round(min(d["t_out"] for d in heated), 1), round(max(d["t_out"] for d in heated), 1)])
+        elif rc_ok:
+            fit = rc
+        else:
+            return waiting()
         ua = fit.ua_w_per_k
-        ci_low = fit.ua_ci_low if fit.ua_ci_low is not None else -1.0
-        if fit.confidence < 0.3 or ci_low <= 0 or ua > 2000:
-            return waiting(f"A first estimate exists but its confidence is only {fit.confidence:.0%}; Heat Pump Pilot does not report a figure below 30%."
-                           + (" " + "; ".join(fit.notes) if fit.notes else ""))
-        cap = fit.capacity_kwh_per_k if math.isfinite(fit.capacity_kwh_per_k) and fit.capacity_kwh_per_k > 0 else None
+        cap = rc.capacity_kwh_per_k if rc_ok and math.isfinite(rc.capacity_kwh_per_k) and rc.capacity_kwh_per_k > 0 else None
         tau_h = cap * 1000.0 / ua if cap else None
         if tau_h is not None and not (2.0 <= tau_h <= 300.0):
             cap, tau_h = None, None  # not a credible capacity; report heat loss only
@@ -702,6 +727,50 @@ class Platform:
         rated = self.settings.heat_pump_rated_kw
         if rated:
             out["rated_margin_kw"] = round(rated - design_kw, 2)
+        return out
+
+    BALANCE_DAYS = 42
+    MIN_RC_R2 = 0.2
+
+    def _daily_balance_days(self, s, now: datetime) -> list[dict[str, Any]]:
+        """Average indoor and outdoor temperature, heat and sunshine for each complete local day.
+
+        Temperatures are interpolated between readings, because Home Assistant stores nothing new while a value
+        holds and the heat pump's service has outages. A day needs nearly all of its hours to count."""
+        today = now.astimezone(LONDON).date()
+        first, _ = local_day_bounds(today - timedelta(days=self.BALANCE_DAYS))
+        end, _ = local_day_bounds(today)
+        pad = timedelta(hours=12)
+
+        def points(sig: Signal) -> list[tuple[datetime, float]]:
+            return [(as_utc(r.ts), r.value) for r in repo.measurements_for(s, self.property_id, sig.value, first - pad, end + pad) if r.value is not None]
+
+        def mean(pts: list[tuple[datetime, float]], times: list[datetime], gap_h: float) -> float:
+            if len(pts) < 2:
+                return math.nan
+            stamps = [p[0] for p in pts]
+            got = []
+            for t in times:
+                k = bisect.bisect_right(stamps, t)
+                if 0 < k < len(pts):
+                    (t0, v0), (t1, v1) = pts[k - 1], pts[k]
+                    if t1 - t0 <= timedelta(hours=gap_h):
+                        got.append(v0 + (v1 - v0) * ((t - t0) / (t1 - t0)))
+            return sum(got) / len(got) if len(got) >= 0.9 * len(times) else math.nan
+
+        t_in, t_out, sun = points(Signal.INDOOR_TEMPERATURE), points(Signal.OUTDOOR_TEMPERATURE), points(Signal.SOLAR_IRRADIANCE)
+        heat = {as_utc(i.start): i.kwh for i in counter_to_intervals(self._counter_measurements(s, Signal.HP_HEAT_HEATING_KWH, first - pad, end + pad), "heating")}
+        out = []
+        for back in range(self.BALANCE_DAYS, 0, -1):
+            d0, d1 = local_day_bounds(today - timedelta(days=back))
+            slots = [d0 + timedelta(minutes=30) * i for i in range(int((d1 - d0) / timedelta(minutes=30)))]
+            kwh = [heat[t] for t in slots if t in heat]
+            if len(kwh) < 0.9 * len(slots):
+                continue
+            mid = [t + timedelta(minutes=15) for t in slots]
+            row = {"start": d0, "t_in": mean(t_in, mid, 12.0), "t_out": mean(t_out, mid, 6.0), "q_kw": sum(kwh) / (0.5 * len(kwh)), "sun_kw": mean(sun, mid, 3.0) / 1000.0}
+            if math.isfinite(row["t_in"]) and math.isfinite(row["t_out"]):
+                out.append(row)
         return out
 
     def _refresh_building_model(self, s, min_age: timedelta = timedelta(hours=6)) -> int | None:
@@ -2010,7 +2079,7 @@ class Platform:
                 "control_enabled": self.settings.control_enabled,
                 "providers": [{"name": h.provider, "ok": h.ok, "last_success_at": h.last_success_at.isoformat() if h.last_success_at else None, "last_error": h.last_error, "details": h.details} for h in provider_health],
                 "integrations": self.capability_report.integrations if self.capability_report else [],
-                "warnings": self.capability_report.warnings if self.capability_report else [],
+                "warnings": (self.capability_report.warnings if self.capability_report else []) + self._energy_feed_warnings(s, now),
                 "signals": signals, "predbat": self.predbat_status(now), "predbat_feed": feed, "missing_for_thermal_model": [x.value for x in (self.capability_report.missing_for_thermal_model() if self.capability_report else [])],
                 "recent_events": events, "record_counts": counts, "last_poll": self.last_poll,
                 "forecast_accuracy": self.forecast_accuracy(s, now=now), "control": self.control_status()}

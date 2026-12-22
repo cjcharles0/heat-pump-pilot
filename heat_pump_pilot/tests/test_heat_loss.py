@@ -24,7 +24,7 @@ def test_heat_loss_recovers_simulator_ground_truth(tmp_path):
     assert abs(est["heat_loss_w_per_k"] - truth) / truth < 0.2
     assert est["ci_low_w_per_k"] < est["heat_loss_w_per_k"] < est["ci_high_w_per_k"]
     assert est["design_kw"] > 0 and est["design_outdoor_c"] <= 0 and est["cooling_rate_c_per_h_at_5c"] is not None
-    assert est["samples"] >= 48 and est["days_with_data"] >= 7
+    assert est["samples"] >= (7 if est["model_type"] == "daily_balance" else 48) and est["days_with_data"] >= 7
     ov = p.overview()
     assert ov["heat_loss"]["status"] == "ok"
     app = create_app(settings, platform=p, poll=False)
