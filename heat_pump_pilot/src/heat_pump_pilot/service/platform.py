@@ -49,6 +49,7 @@ class Platform:
     seen_at: dict[str, datetime] = field(default_factory=dict)  # signal -> when its entity was last seen live
     predbat: Any = None  # Predbat's published plan, read each cycle when Predbat is installed (read only)
     _memo: dict[tuple, Any] = field(default_factory=dict)
+    _hourly_sync: tuple = (None, None)  # when the hourly statistics were last read, and for which sensors
 
     def _cached(self, key: tuple, compute):
         """Cache a derived result until the next poll changes the data. Keeps the
@@ -153,11 +154,60 @@ class Platform:
                     log.info("no history yet for %s; fetching the full %d days", ", ".join(sorted(mapped - have)), self.settings.backfill_days)
                     force = True
             days = self.settings.backfill_days if force else (self.settings.backfill_days if earliest is None or (self.clock.now() - as_utc(earliest[0])) < timedelta(days=self.settings.backfill_days - 2) else 2)
+        if self.settings.data_mode == DataMode.HOME_ASSISTANT:
+            self._drop_mislabelled()
+            await self.sync_hourly()
         if days:
             await self.backfill(days)
         await self.poll_once()
         if self.settings.data_mode == DataMode.HOME_ASSISTANT:
             await self.backfill_rates(self.settings.backfill_days)
+
+    def _drop_mislabelled(self) -> int:
+        """Forget energy filed under the wrong signal because an entity id no longer matches its reading."""
+        if not hasattr(self.telemetry, "mislabelled"):
+            return 0
+        from ..domain.signals import SignalKind
+
+        counters = [sig for sig, spec in SIGNAL_CATALOGUE.items() if spec.kind == SignalKind.CUMULATIVE]
+        with session_scope(self.settings.database_url) as s:
+            n = repo.drop_mislabelled(s, self.property_id, counters, self.telemetry.mislabelled)
+            if n:
+                msg = f"removed {n} readings stored under the wrong signal: the Vaillant sensors' entity ids no longer match what they report"
+                log.warning(msg)
+                repo.log_quality_event(s, self.property_id, "info", "migration", msg)
+        self._memo.clear()
+        return n
+
+    # the integration revises yesterday and today; the extra days cover short outages
+    HOURLY_REFRESH = timedelta(days=4)
+
+    async def sync_hourly(self) -> int:
+        """Bring in the integration's hourly energy statistics, late corrections included.
+
+        The whole history on start-up or when a sensor's mapping changes; after that, everything since the
+        last successful read plus a margin. A failure is logged and retried on the next collection."""
+        mapped = {(x.signal, x.entity_id, x.hourly_id) for x in getattr(self.telemetry, "mapping", []) if getattr(x, "hourly_id", None)}
+        if not mapped:
+            return 0
+        now = self.clock.now()
+        last, known = self._hourly_sync
+        full = last is None or known != mapped
+        since = now - timedelta(days=self.settings.backfill_days) if full else last - self.HOURLY_REFRESH
+        since = since.replace(minute=0, second=0, microsecond=0)
+        try:
+            got = await self.telemetry.read_hourly(since, now)
+            with session_scope(self.settings.database_url) as s:
+                n = sum(repo.replace_hourly(s, self.property_id, sig.value, since, rows) for sig, rows in got.items())
+        except Exception as exc:  # noqa: BLE001
+            log.warning("hourly energy statistics unavailable: %s", exc)
+            with session_scope(self.settings.database_url) as s:
+                repo.log_quality_event(s, self.property_id, "warning", self.telemetry.name, f"hourly energy statistics unavailable: {exc}")
+            return 0
+        self._hourly_sync = (now, mapped)
+        if full:
+            log.info("imported %d hourly energy figures for %s", n, ", ".join(sorted(x.value for x in got)))
+        return n
 
     async def backfill_rates(self, days: int) -> int:
         """Past unit rates for the current import tariff from Octopus's public API.
@@ -216,6 +266,7 @@ class Platform:
     async def poll_once(self) -> dict[str, Any]:
         """Read every provider once and persist. Failures are isolated per provider."""
         result: dict[str, Any] = {"at": self.clock.now().isoformat()}
+        result["hourly"] = await self.sync_hourly()
         with session_scope(self.settings.database_url) as s:
             try:
                 meas = await self.telemetry.read_measurements()
@@ -226,6 +277,7 @@ class Platform:
             except Exception as exc:  # noqa: BLE001
                 result["measurements_error"] = str(exc)
                 repo.log_quality_event(s, self.property_id, "error", self.telemetry.name, str(exc))
+            relabelled = hasattr(self.telemetry, "labels_changed") and self.telemetry.labels_changed()
             try:
                 result["predbat"] = self._refresh_predbat()
             except Exception as exc:  # noqa: BLE001
@@ -306,6 +358,12 @@ class Platform:
             except Exception as exc:  # noqa: BLE001
                 result["heat_pump_model_error"] = str(exc)
                 repo.log_quality_event(s, self.property_id, "error", "heat_pump_model", str(exc))
+        if relabelled:
+            log.warning("a Vaillant energy sensor now reports a different reading; matching the sensors again")
+            self.capability_report = await self.telemetry.discover()
+            result["relabelled"] = self._drop_mislabelled()
+            await self.sync_hourly()
+            self._memo.clear()
         self.last_poll.update(result)
         return result
 

@@ -28,6 +28,8 @@ class HAState:
     last_reported: datetime | None = None  # moves on every write, even an unchanged one (Home Assistant 2024.3 and later)
     platform: str | None = None  # from entity registry when available
     disabled: bool = False
+    original_name: str | None = None  # the name the integration gives it now (entity registry); unlike the id, it follows changes
+    unique_id: str | None = None
 
     @property
     def domain(self) -> str:
@@ -142,6 +144,7 @@ class HAClient:
         end: datetime | None = None,
         period: str = "hour",
         types: tuple[str, ...] = ("sum", "mean", "change", "state"),
+        units: dict[str, str] | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         msg: dict[str, Any] = {
             "type": "recorder/statistics_during_period",
@@ -152,7 +155,13 @@ class HAClient:
         }
         if end:
             msg["end_time"] = end.isoformat()
+        if units:
+            msg["units"] = units
         return await self.ws_call(msg)
+
+    async def statistic_ids(self) -> list[dict[str, Any]]:
+        """Every long-term statistic, including those an integration writes itself."""
+        return await self.ws_call({"type": "recorder/list_statistic_ids", "statistic_type": "sum"})
 
     async def weather_forecast(self, entity_id: str, kind: str = "hourly") -> list[dict[str, Any]]:
         """weather.get_forecasts is a read-only service that returns a response."""
@@ -171,11 +180,13 @@ class HAClient:
     async def states_with_registry(self) -> list[HAState]:
         """States enriched with the integration platform from the entity registry."""
         states, registry = await asyncio.gather(self.states(), self.entity_registry())
-        platforms = {e["entity_id"]: (e.get("platform"), e.get("disabled_by")) for e in registry}
+        entries = {e["entity_id"]: e for e in registry}
         for s in states:
-            plat, disabled = platforms.get(s.entity_id, (None, None))
-            s.platform = plat
-            s.disabled = disabled is not None
+            e = entries.get(s.entity_id, {})
+            s.platform = e.get("platform")
+            s.disabled = e.get("disabled_by") is not None
+            s.original_name = e.get("original_name")
+            s.unique_id = e.get("unique_id")
         return states
 
 

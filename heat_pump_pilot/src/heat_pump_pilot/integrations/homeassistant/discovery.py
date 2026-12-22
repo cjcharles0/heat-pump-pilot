@@ -38,6 +38,38 @@ _EXCLUDE_SUBSTRINGS = ("forecast_", "model_y_", "tesla_", "inverter_internal", "
 _DUPLICATE_SUFFIX = re.compile(r"_\d$")
 
 
+# What a myVAILLANT energy sensor measures. The integration identifies these sensors by their position in
+# Vaillant's list, so when the list changes (cooling added, say) an entity keeps its old id and carries a
+# different reading: an aroTHERM plus had heating electricity in "..._earned_environment_energy_domestic_hot_water".
+_VAILLANT_READING = re.compile(
+    r"(consumed_electrical_energy|consumed_primary_energy|earned_environment_energy|heat_generated)"
+    r"_(domestic_hot_water|heating|cooling)(_\d+)?$")
+
+
+def vaillant_reading(state: HAState) -> str | None:
+    """The reading a myVAILLANT energy sensor carries now, from its name rather than its id."""
+    if state.platform != "mypyllant":
+        return None
+    for name in (state.original_name, state.attributes.get("friendly_name")):
+        found = _VAILLANT_READING.search(re.sub(r"[^a-z0-9]+", "_", (name or "").lower()).strip("_"))
+        if found:
+            return f"{found[1]}_{found[2]}"
+    return None
+
+
+def match_id(state: HAState) -> str:
+    """The id to match hints against: the entity id, with its reading corrected to what it reports now."""
+    eid = state.entity_id.lower()
+    reading = vaillant_reading(state)
+    return _VAILLANT_READING.sub(reading, eid) if reading else eid
+
+
+def carries(state: HAState, spec: SignalSpec) -> bool:
+    """Does the sensor's current reading match *spec*? Names only: whether it is live or enabled is beside the point."""
+    eid = match_id(state)
+    return any(h in eid for h in spec.hints) and not any(x in eid for x in spec.exclude)
+
+
 def compatible(state: HAState, spec: SignalSpec) -> bool:
     """Could *state* carry *spec* at all, whatever its name? (domain, kind and unit only)
 
@@ -61,7 +93,7 @@ def compatible(state: HAState, spec: SignalSpec) -> bool:
 
 def _score(state: HAState, spec: SignalSpec) -> tuple[float, str]:
     """Return (confidence 0..1, note) for mapping *state* to *spec*."""
-    eid = state.entity_id.lower()
+    eid = match_id(state)
     if any(x in eid for x in _EXCLUDE_SUBSTRINGS) or _DUPLICATE_SUFFIX.search(eid):
         return 0.0, "excluded"
     if state.disabled:
@@ -84,6 +116,8 @@ def _score(state: HAState, spec: SignalSpec) -> tuple[float, str]:
         if hint in eid:
             score = 1.0 - rank * 0.12  # earlier (more specific) hints score higher
             note = f"matched hint '{hint}'"
+            if eid != state.entity_id.lower():
+                note += "; matched on its name, because its entity id describes a different reading"
             break
     if score == 0.0:
         return 0.0, ""
